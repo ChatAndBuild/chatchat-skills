@@ -21,6 +21,9 @@ DEFAULT_RESPONSE_FORMAT = "text"
 DEFAULT_CHUNKING_STRATEGY = "auto"
 MAX_OPENAI_AUDIO_BYTES = 25 * 1024 * 1024
 MAX_ATLAS_AUDIO_BYTES = 500 * 1024 * 1024
+# Atlas takes the audio as an inline Base64 string, which this script holds in
+# memory several times over (raw bytes, Base64 text, serialized JSON body).
+MAX_ATLAS_INLINE_AUDIO_BYTES = 64 * 1024 * 1024
 MAX_KNOWN_SPEAKERS = 4
 ATLAS_POLL_INTERVAL_SECONDS = 2.0
 ATLAS_MAX_POLL_INTERVAL_SECONDS = 10.0
@@ -159,6 +162,12 @@ def _validate_audio(path: Path, provider: str) -> None:
     max_bytes = (
         MAX_OPENAI_AUDIO_BYTES if provider == "openai" else MAX_ATLAS_AUDIO_BYTES
     )
+    if provider != "openai" and size > MAX_ATLAS_INLINE_AUDIO_BYTES:
+        _die(
+            f"Audio file is too large to send inline to Atlas Cloud "
+            f"(limit {MAX_ATLAS_INLINE_AUDIO_BYTES // (1024 * 1024)}MB, "
+            f"got {size} bytes): {path}. Split or compress the audio first."
+        )
     if size > max_bytes:
         _warn(
             f"Audio file exceeds {max_bytes // (1024 * 1024)}MB limit "
@@ -291,8 +300,13 @@ def _run_atlas_one(
     deadline = monotonic() + ATLAS_POLL_TIMEOUT_SECONDS
     poll_interval = ATLAS_POLL_INTERVAL_SECONDS
 
-    while monotonic() < deadline:
-        sleep(poll_interval)
+    while True:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(poll_interval, remaining))
+        if monotonic() >= deadline:
+            break
         prediction = _atlas_data(
             request_json(prediction_url, "GET", api_key, None)
         )
@@ -305,7 +319,9 @@ def _run_atlas_one(
             )
         poll_interval = min(poll_interval * 2, ATLAS_MAX_POLL_INTERVAL_SECONDS)
 
-    raise RuntimeError("Atlas transcription timed out after 300 seconds")
+    raise RuntimeError(
+        f"Atlas transcription timed out after {ATLAS_POLL_TIMEOUT_SECONDS:g} seconds"
+    )
 
 
 def _format_atlas_output(result: Dict[str, Any], response_format: str) -> str:
