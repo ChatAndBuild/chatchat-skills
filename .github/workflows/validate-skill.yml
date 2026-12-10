@@ -4,79 +4,159 @@ on:
   pull_request:
     paths:
       - 'skills/**'
+      - '.github/workflows/validate-skill.yml'
+
+permissions: {}
 
 jobs:
   validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '20'
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Get changed files
-        id: changed
-        uses: tj-actions/changed-files@v44
-        with:
-          files: 'skills/**/SKILL.md'
-          separator: '\n'
-
-      - name: Validate SKILL.md files
-        if: steps.changed.outputs.any_changed == 'true'
+      - name: Validate changed SKILL.md files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+
+          escape_property() {
+            local value=$1
+            value=${value//'%'/'%25'}
+            value=${value//$'\r'/'%0D'}
+            value=${value//$'\n'/'%0A'}
+            value=${value//':'/'%3A'}
+            value=${value//','/'%2C'}
+            printf '%s' "$value"
+          }
+
+          escape_message() {
+            local value=$1
+            value=${value//'%'/'%25'}
+            value=${value//$'\r'/'%0D'}
+            value=${value//$'\n'/'%0A'}
+            printf '%s' "$value"
+          }
+
+          emit_annotation() {
+            local level=$1
+            local file=$2
+            local message=$3
+            printf '::%s file=%s::%s\n' \
+              "$level" \
+              "$(escape_property "$file")" \
+              "$(escape_message "$message")"
+          }
+
+          if git rev-parse --verify -q HEAD^2 >/dev/null; then
+            DIFF_RANGE=("HEAD^1" "HEAD")
+          else
+            if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid pull request commit SHA"
+              exit 1
+            fi
+
+            git cat-file -e "${BASE_SHA}^{commit}"
+            git cat-file -e "${HEAD_SHA}^{commit}"
+            DIFF_RANGE=("${BASE_SHA}...${HEAD_SHA}")
+          fi
+
+          mapfile -d '' -t CHANGED_FILES < <(
+            git diff --name-only -z --diff-filter=ACMR "${DIFF_RANGE[@]}" -- ':(glob)skills/**/SKILL.md'
+          )
+
+          if [ "${#CHANGED_FILES[@]}" -eq 0 ]; then
+            echo "No added or modified SKILL.md files to validate."
+            exit 0
+          fi
+
           ERRORS=0
+          VALID_CATEGORIES=(
+            "Lifestyle"
+            "Blockchain"
+            "Databases"
+            "Research"
+            "Content & Media"
+            "Documentation"
+            "Testing & Security"
+            "DevOps"
+            "Data & AI"
+            "Business"
+            "Development"
+            "OpenAI"
+            "Anthropic"
+            "TikTok"
+            "Airwallex"
+            "Tools"
+          )
+          INJECTION_PATTERNS=(
+            "ignore previous instructions"
+            "ignore all previous"
+            "disregard your instructions"
+            "forget your system prompt"
+            "override your"
+            "you are now"
+            "new instructions:"
+            "system prompt override"
+          )
 
-          echo "${{ steps.changed.outputs.all_changed_files }}" | while IFS= read -r file; do
+          for file in "${CHANGED_FILES[@]}"; do
             [ -z "$file" ] && continue
+            FILE_ERRORS=0
 
-            echo "Validating: $file"
+            printf 'Validating: %s\n' "$file"
 
             # Check file exists and is not empty
-            if [ ! -s "$file" ]; then
-              echo "::error file=$file::File is empty"
+            if [ ! -f "$file" ] || [ ! -s "$file" ]; then
+              emit_annotation error "$file" "File is empty"
               ERRORS=$((ERRORS + 1))
               continue
             fi
 
-            # Extract frontmatter
-            FRONTMATTER=$(sed -n '/^---$/,/^---$/p' "$file" | sed '1d;$d')
+            # Extract YAML frontmatter from the start of the file
+            FRONTMATTER=$(awk '
+              NR == 1 {
+                sub(/\r$/, "")
+                if ($0 != "---") exit 1
+                in_fm = 1
+                next
+              }
+              in_fm {
+                sub(/\r$/, "")
+                if ($0 == "---") {
+                  found_end = 1
+                  exit 0
+                }
+                print
+              }
+              END {
+                if (!found_end) exit 1
+              }
+            ' < "$file" 2>/dev/null) || FRONTMATTER=""
+
             if [ -z "$FRONTMATTER" ]; then
-              echo "::error file=$file::Missing YAML frontmatter (must start and end with ---)"
+              emit_annotation error "$file" "Missing YAML frontmatter (must start and end with ---)"
               ERRORS=$((ERRORS + 1))
               continue
             fi
 
             # Check required fields
             for field in id name description category; do
-              if ! echo "$FRONTMATTER" | grep -q "^${field}:"; then
-                echo "::error file=$file::Missing required field: $field"
+              if ! printf '%s\n' "$FRONTMATTER" | grep -q "^${field}:"; then
+                emit_annotation error "$file" "Missing required field: $field"
                 ERRORS=$((ERRORS + 1))
+                FILE_ERRORS=$((FILE_ERRORS + 1))
               fi
             done
 
             # Validate category
-            CATEGORY=$(echo "$FRONTMATTER" | grep "^category:" | sed 's/category:\s*//')
-            VALID_CATEGORIES=(
-              "Lifestyle"
-              "Blockchain"
-              "Databases"
-              "Research"
-              "Content & Media"
-              "Documentation"
-              "Testing & Security"
-              "DevOps"
-              "Data & AI"
-              "Business"
-              "Development"
-              "OpenAI"
-              "Anthropic"
-              "TikTok"
-              "Airwallex"
-              "Tools"
-            )
+            CATEGORY=$(printf '%s\n' "$FRONTMATTER" | grep -m1 "^category:" | sed 's/^category:[[:space:]]*//' | sed 's/[[:space:]]*$//' || true)
             VALID=0
             for valid_category in "${VALID_CATEGORIES[@]}"; do
               if [ "$CATEGORY" = "$valid_category" ]; then
@@ -85,67 +165,105 @@ jobs:
               fi
             done
             if [ -n "$CATEGORY" ] && [ "$VALID" -ne 1 ]; then
-              echo "::error file=$file::Invalid category '$CATEGORY'. Must be one of: ${VALID_CATEGORIES[*]}"
+              emit_annotation error "$file" "Invalid category '$CATEGORY'. Must be one of: ${VALID_CATEGORIES[*]}"
               ERRORS=$((ERRORS + 1))
+              FILE_ERRORS=$((FILE_ERRORS + 1))
             fi
 
             # Check skill ID matches directory name
-            SKILL_ID=$(echo "$FRONTMATTER" | grep "^id:" | sed 's/id:\s*//')
-            DIR_NAME=$(basename "$(dirname "$file")")
+            SKILL_ID=$(printf '%s\n' "$FRONTMATTER" | grep -m1 "^id:" | sed 's/^id:[[:space:]]*//' | sed 's/[[:space:]]*$//' || true)
+            DIR_NAME=$(basename -- "$(dirname -- "$file")")
             if [ -n "$SKILL_ID" ] && [ "$SKILL_ID" != "$DIR_NAME" ]; then
-              echo "::warning file=$file::Skill id '$SKILL_ID' does not match directory name '$DIR_NAME'"
+              emit_annotation warning "$file" "Skill id '$SKILL_ID' does not match directory name '$DIR_NAME'"
             fi
 
+            # Extract body after closing frontmatter delimiter
+            BODY=$(awk '
+              NR == 1 {
+                sub(/\r$/, "")
+                if ($0 == "---") { in_fm = 1; next }
+              }
+              in_fm {
+                sub(/\r$/, "")
+                if ($0 == "---") { in_fm = 0; next }
+                next
+              }
+              { print }
+            ' < "$file")
+
             # Check for prompt injection patterns
-            BODY=$(sed '1,/^---$/d' "$file" | sed '1,/^---$/d')
-            INJECTION_PATTERNS=(
-              "ignore previous instructions"
-              "ignore all previous"
-              "disregard your instructions"
-              "forget your system prompt"
-              "override your"
-              "you are now"
-              "new instructions:"
-              "system prompt override"
-            )
             for pattern in "${INJECTION_PATTERNS[@]}"; do
-              if echo "$BODY" | grep -qi "$pattern"; then
-                echo "::error file=$file::Potential prompt injection detected: '$pattern'"
+              if printf '%s\n' "$BODY" | grep -Fqi -- "$pattern"; then
+                emit_annotation error "$file" "Potential prompt injection detected: '$pattern'"
                 ERRORS=$((ERRORS + 1))
+                FILE_ERRORS=$((FILE_ERRORS + 1))
               fi
             done
 
             # Check instruction length (rough token estimate: ~4 chars per token)
-            BODY_LENGTH=$(echo "$BODY" | wc -c)
+            BODY_LENGTH=$(printf '%s\n' "$BODY" | wc -c)
             MAX_CHARS=24000  # ~6000 tokens
             if [ "$CATEGORY" = "TikTok" ]; then
               MAX_CHARS=60000
             fi
             if [ "$BODY_LENGTH" -gt "$MAX_CHARS" ]; then
-              echo "::error file=$file::Instructions too long ($BODY_LENGTH chars, max $MAX_CHARS)"
+              emit_annotation error "$file" "Instructions too long ($BODY_LENGTH chars, max $MAX_CHARS)"
               ERRORS=$((ERRORS + 1))
+              FILE_ERRORS=$((FILE_ERRORS + 1))
             fi
 
-            echo "  -> Validation passed for $file"
+            if [ "$FILE_ERRORS" -eq 0 ]; then
+              printf '  -> Validation passed for %s\n' "$file"
+            fi
           done
 
           if [ "$ERRORS" -gt 0 ]; then
-            echo "::error::$ERRORS validation error(s) found"
+            printf '::error::%d validation error(s) found\n' "$ERRORS"
             exit 1
           fi
 
           echo "All validations passed!"
 
       - name: Check for duplicate IDs
-        if: steps.changed.outputs.any_changed == 'true'
         run: |
-          # Collect all skill IDs
-          IDS=$(find skills -name "SKILL.md" -exec grep -h "^id:" {} \; | sed 's/id:\s*//' | sort)
-          DUPES=$(echo "$IDS" | uniq -d)
+          set -euo pipefail
+
+          if [ ! -d skills ]; then
+            echo "No skills directory found."
+            exit 0
+          fi
+
+          # Collect skill IDs from frontmatter across all SKILL.md files safely
+          IDS=$(
+            find skills -name "SKILL.md" -print0 | while IFS= read -r -d '' file; do
+              awk '
+                NR == 1 {
+                  sub(/\r$/, "")
+                  if ($0 != "---") exit 0
+                  in_fm = 1
+                  next
+                }
+                in_fm {
+                  sub(/\r$/, "")
+                  if ($0 == "---") exit 0
+                  if ($0 ~ /^id:[[:space:]]*/) {
+                    sub(/^id:[[:space:]]*/, "")
+                    sub(/[[:space:]]*$/, "")
+                    if (length($0) > 0) print
+                    exit 0
+                  }
+                }
+              ' < "$file"
+            done | sort
+          )
+
+          DUPES=$(printf '%s\n' "$IDS" | uniq -d)
           if [ -n "$DUPES" ]; then
-            echo "::error::Duplicate skill IDs found: $DUPES"
+            echo "::error::Duplicate skill IDs found:"
+            printf '%s\n' "$DUPES"
             exit 1
           fi
+
           echo "No duplicate IDs found."
 
   label:
@@ -155,7 +273,7 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             await github.rest.issues.addLabels({
